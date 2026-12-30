@@ -259,4 +259,111 @@ describe('bin/package-ledger.js', () => {
       expect(fs.existsSync(path.join(dir, 'build'))).toBe(false);
     });
   });
+
+  describe('audit', () => {
+    const http = require('http');
+    const {execFile} = require('child_process');
+    const name = 'mage-os/product-community-edition';
+    let server;
+    let repoUrl;
+    let served;
+    let requests;
+    let unavailable;
+
+    beforeEach(async () => {
+      requests = [];
+      unavailable = {};
+      // Skips the wait between retries, but leaves the timers of fetch alone
+      fs.writeFileSync(path.join(dir, 'no-wait.js'), `
+        const wait = setTimeout;
+        global.setTimeout = (callback, delay, ...args) => wait(callback, [1000, 5000, 15000].includes(delay) ? 0 : delay, ...args);
+      `);
+      server = http.createServer((request, response) => {
+        const file = decodeURIComponent(request.url.split('?')[0]);
+        requests.push(file);
+        if (unavailable[file]-- > 0) {
+          response.writeHead(503);
+          return response.end();
+        }
+        response.writeHead(file in served ? 200 : 404);
+        response.end(served[file] || '');
+      });
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      repoUrl = `http://127.0.0.1:${server.address().port}/`;
+      const version = {
+        name,
+        version: '2.0.0',
+        version_normalized: '2.0.0.0',
+        dist: {type: 'zip', url: `${repoUrl}packages/${name}-2.0.0.zip`, shasum: sha1('published')},
+        'published-time': TIME,
+      };
+      served = {
+        '/packages.json': JSON.stringify({
+          packages: [],
+          includes: {'include/all$abc.json': {sha1: 'abc'}},
+          'metadata-url': '/p2/%package%.json',
+          'available-packages': [name],
+        }),
+        '/include/all$abc.json': JSON.stringify({packages: {[name]: {'2.0.0': version}}}),
+        [`/p2/${name}.json`]: JSON.stringify({packages: {[name]: [version]}}),
+      };
+    });
+
+    afterEach(async () => {
+      await new Promise(resolve => server.close(resolve));
+    });
+
+    const audit = () => new Promise(resolve => execFile(
+      process.execPath,
+      ['--require', './no-wait.js', CLI, 'audit', `--ledger=${ledgerFile}`, `--repoUrl=${repoUrl}`, '--checkTimes'],
+      {cwd: dir, encoding: 'utf8'},
+      (error, stdout) => resolve({status: error ? error.code : 0, stdout})
+    ));
+
+    it('passes on the packages.json satis writes and fetches it once', async () => {
+      const result = await audit();
+      expect(result.status).toBe(0);
+      expect(requests.filter(file => file === '/packages.json')).toHaveLength(1);
+    });
+
+    it('retries a request the server fails', async () => {
+      unavailable = {[`/p2/${name}.json`]: 2};
+      expect((await audit()).status).toBe(0);
+    });
+
+    it('exits 2 when the server stays unavailable', async () => {
+      unavailable = {[`/p2/${name}.json`]: Infinity};
+      const result = await audit();
+      expect(result.status).toBe(2);
+      expect(result.stdout).toContain('HTTP 503');
+    });
+
+    it('exits 1 when a difference was found before the server became unavailable', async () => {
+      served['/include/all$abc.json'] = JSON.stringify({packages: {}});
+      unavailable = {[`/p2/${name}.json`]: Infinity};
+      expect((await audit()).status).toBe(1);
+    });
+
+    it.each([
+      ['is missing', () => delete served[`/p2/${name}.json`], 'HTTP 404'],
+      ['is no JSON', () => served[`/p2/${name}.json`] = '<html>', 'Invalid JSON'],
+    ])('exits 1 without a retry when a metadata file %s', async (_, change, failure) => {
+      change();
+      const result = await audit();
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain(`FAILED: ${failure}`);
+      expect(requests.filter(file => file === `/p2/${name}.json`)).toHaveLength(1);
+    });
+
+    it.each([
+      ['providers-url', {'providers-url': '/p/%package%$%hash%.json'}, 'FAILED: packages.json: unexpected providers-url'],
+      ['a changed metadata-url', {'metadata-url': 'https://evil.example.com/p2/%package%.json'}, 'FAILED: packages.json: metadata-url is'],
+    ])('fails once on a packages.json with %s', async (_, change, failure) => {
+      served['/packages.json'] = JSON.stringify({...JSON.parse(served['/packages.json']), ...change});
+      const result = await audit();
+      expect(result.status).toBe(1);
+      expect(result.stdout.split('\n').filter(line => line.startsWith(failure))).toHaveLength(1);
+      expect(result.stdout).not.toContain('do not match the ledger');
+    });
+  });
 });
